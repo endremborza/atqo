@@ -33,7 +33,8 @@ class SingleCPUActor(ActorBase):
 class DistAPIBase(ABC):
     """Runs actors for the scheduler. The defaults start, stop and run actors
     inline on the event loop thread; a backend whose calls block overrides
-    them to run elsewhere."""
+    them to run elsewhere. A future of ``get_future`` that raises
+    ``ActorBroken`` has its actor replaced."""
 
     @property
     def exception(self):

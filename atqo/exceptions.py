@@ -8,7 +8,8 @@ class ActorListenBreaker(Exception):
 class ActorBroken(ActorListenBreaker):
     """The actor failed while it held a task (its worker died, or the channel
     to it broke), so its state is unknown: it is replaced, and the attempt
-    counts against the task's ``allowed_fail_count``."""
+    counts against the task's ``allowed_fail_count``. A dist API raises it from
+    the future of ``get_future``; a task out of attempts has it as its result."""
 
 
 class NotEnoughResources(Exception):
