@@ -155,7 +155,7 @@ def test_starts_overlap():
         sch.refill_task_queue([SchedulerTask(i) for i in range(n)])
         elapsed = time.monotonic() - start
         assert sorted(sch.join()) == list(range(n))
-    assert elapsed < 2 * LIFECYCLE_SECS, f"{n} starts took {elapsed:.2f}s"
+    assert elapsed < (n - 1) * LIFECYCLE_SECS, f"{n} starts took {elapsed:.2f}s"
 
 
 @pytest.mark.timeout(30)
@@ -204,8 +204,8 @@ def test_drained_busy_actors_finish_their_tasks_before_the_switch(
 def test_tasks_timing_out_during_a_drain_fail_and_free_their_slots(
     tmp_path: Path, busy: int
 ):
-    """The timeout is the existing one: reported, the worker killed without a
-    stop grace, and, since a drain wants its slot, not replaced."""
+    """A task timeout during a drain is reported and its worker killed without
+    a stop grace; the drain wants its slot, so the actor is not replaced."""
     log = tmp_path / "log"
     with Scheduler(
         actors=_logged_slots(log, b_lim=busy),

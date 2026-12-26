@@ -66,8 +66,6 @@ def test_all_failures_terminate():
 
 @pytest.mark.timeout(5)
 def test_stalled_scheduler_raises():
-    import threading
-
     class Wedged(SingleCPUActor):
         def consume(self, x):
             threading.Event().wait()  # pragma: no cover
