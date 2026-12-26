@@ -22,7 +22,6 @@ from .exceptions import (
     UnknownResource,
 )
 from .exchange import ResourceExchange
-from .rate import RateGate, RateLimit
 from .utils import dic_val_filt
 
 POISON_PILL = None
@@ -144,7 +143,6 @@ class Scheduler:
         self,
         actors: Optional[Iterable[Union[type[ActorBase], partial, ActorSlot]]] = None,
         resources: Optional[dict[str, int]] = None,
-        rate_limits: Optional[dict[str, RateLimit]] = None,
         distributed_system: type[DistAPIBase] = SyncAPI,
         task_timeout: Optional[float] = None,
         stall_timeout: Optional[float] = None,
@@ -153,7 +151,6 @@ class Scheduler:
     ) -> None:
         actors = list(actors or [])
         resources = dict(resources) if resources is not None else _default_resources()
-        rate_limits = dict(rate_limits) if rate_limits else {}
 
         slots: dict[str, _Slot] = {}
         for entry in actors:
@@ -182,7 +179,6 @@ class Scheduler:
 
         self._slots = slots
         self._resources = resources
-        self._rate_gate = RateGate(rate_limits)
         self._task_timeout = task_timeout
         self._stall_timeout = stall_timeout
         self._poll_interval = poll_interval
@@ -203,7 +199,6 @@ class Scheduler:
                 self._task_queues[name],
                 self._result_queue,
                 self._loop,
-                self._rate_gate,
                 self._task_timeout,
                 self._verbose,
             )
@@ -371,8 +366,6 @@ class Scheduler:
             task.actor = next(iter(self._slots))
         else:
             task.actor = self._resolve_actor_key(task.actor)
-        if task.rate_costs:
-            self._rate_gate.validate_cost(task.rate_costs)
 
     def _resolve_actor_key(self, actor):
         if isinstance(actor, ActorSlot):
@@ -498,7 +491,6 @@ class ActorSet:
         task_queue: TaskQueue,
         result_queue: Queue,
         loop: asyncio.AbstractEventLoop,
-        rate_gate: RateGate,
         task_timeout: Optional[float],
         debug: bool,
     ) -> None:
@@ -508,7 +500,6 @@ class ActorSet:
         self._task_queue = task_queue
         self._result_queue = result_queue
         self._loop = loop
-        self._rate_gate = rate_gate
         self._task_timeout = task_timeout
         self._debug = debug
 
@@ -636,12 +627,6 @@ class ActorSet:
         source_queue: TaskQueue,
     ):
         try:
-            if task.rate_costs:
-                while True:
-                    wait = self._rate_gate.try_consume(task.rate_costs)
-                    if wait <= 0:
-                        break
-                    await asyncio.sleep(wait)
             future = self.dist_api.get_future(running_actor, task)
             if self._task_timeout is not None:
                 out = await asyncio.wait_for(future, timeout=self._task_timeout)
@@ -691,7 +676,6 @@ class ActorSet:
 class SchedulerTask:
     argument: Any
     actor: Optional[Union[type[ActorBase], str, partial, "ActorSlot"]] = None
-    rate_costs: dict[str, int] = field(default_factory=dict)
     allowed_fail_count: int = 1
 
     def __post_init__(self):

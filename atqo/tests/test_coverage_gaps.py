@@ -12,7 +12,6 @@ import pytest
 from atqo import (
     ActorBase,
     MultiProcAPI,
-    RateLimit,
     Scheduler,
     SchedulerStalled,
     SchedulerTask,
@@ -20,7 +19,6 @@ from atqo import (
     SyncAPI,
 )
 from atqo.exchange import NumStore, ResourceExchange
-from atqo.rate import RateGate
 
 
 class Echo(SingleCPUActor):
@@ -103,19 +101,6 @@ def test_actor_with_empty_requirements_runs():
         sch.refill_task_queue([SchedulerTask(1, actor=Free)])
         out = sch.join()
     assert out == [("free", 1)]
-
-
-def test_rate_gate_empty_costs_returns_zero():
-    gate = RateGate({"r": RateLimit(2, per_seconds=1.0)})
-    assert gate.try_consume({}) == 0.0
-
-
-def test_rate_gate_negative_cost_rejected():
-    gate = RateGate({"r": RateLimit(2, per_seconds=1.0)})
-    with pytest.raises(ValueError):
-        gate.validate_cost({"r": 0})
-    with pytest.raises(ValueError):
-        gate.validate_cost({"r": -1})
 
 
 def test_refill_with_empty_list_noop():

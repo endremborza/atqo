@@ -24,14 +24,6 @@ class UnknownResource(Exception):
     pass
 
 
-class UnknownRateLimit(Exception):
-    pass
-
-
-class ImpossibleRateCost(Exception):
-    pass
-
-
 class UnknownActor(Exception):
     pass
 

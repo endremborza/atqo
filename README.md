@@ -4,7 +4,7 @@
 
 Async task queue orchestrator with resource-aware scheduling.
 
-Each actor class declares what it consumes (`requirements`); the scheduler holds the pool (`resources`) and decides how many actors of each class to run. Optional per-task rate limits gate dispatch against time-windowed budgets.
+Each actor class declares what it consumes (`requirements`); the scheduler holds the pool (`resources`) and decides how many actors of each class to run. Its locks hold across every thread and process of the machine.
 
 ## Install
 
@@ -38,22 +38,25 @@ scheduler.refill_task_queue(
 results = scheduler.join()
 ```
 
-## Rate limits
+## Locks
 
-Per-task budgets recover over time (token bucket), independent of the static resource pool:
+A lock is an `flock` on a lock file, so while it is held no other holder gets it: not another thread, not a worker of this or another scheduler, not any other process of the machine. The kernel drops it when its holder exits, however it exits.
 
 ```python
-from atqo import RateLimit
+from atqo import FileLock, get_lock
 
-scheduler = Scheduler(
-    actors=[Scraper],
-    resources={"cpu": 4},
-    rate_limits={"site_a": RateLimit(10, per_seconds=60)},
-)
-SchedulerTask(url, actor=Scraper, rate_costs={"site_a": 1})
+with get_lock("site_a"):  # any string names a lock
+    ...
+
+lock = FileLock(data_dir / ".lock")  # a lock beside the data it guards
+if lock.acquire(blocking=False):
+    try:
+        ...
+    finally:
+        lock.release()
 ```
 
-A task whose `rate_costs` exceeds a bucket's `capacity` raises `ImpossibleRateCost` at ingress — it could never run.
+A named lock's file is in `atqo.locks.LOCK_DIR`, under `XDG_RUNTIME_DIR` when that is set, and processes share a named lock only when they agree on it: a lock that has to hold for whatever touches a path is a `FileLock` beside the path. A `FileLock` pickles unheld, so an actor under `MultiProcAPI` can take one as an argument. Lock files are never deleted, since deleting one under a waiter would let two holders in.
 
 ## Simple parallel API
 

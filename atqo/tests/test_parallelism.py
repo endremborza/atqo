@@ -12,7 +12,7 @@ comfortable margin for the broken-vs-correct gap.
 
 import time
 
-from atqo import ActorBase, RateLimit, Scheduler, SchedulerTask, SingleCPUActor
+from atqo import ActorBase, Scheduler, SchedulerTask, SingleCPUActor
 
 from .conftest import ThreadedAPI
 
@@ -154,36 +154,4 @@ def test_multi_actor_classes_run_in_parallel():
     assert elapsed < 0.3, (
         f"actor classes not running in parallel: {elapsed:.3f}s "
         f"(parallel ≈0.2s, serialized ≈0.4s)"
-    )
-
-
-def test_rate_limit_sustained_throughput():
-    """With workers >> rate, the rate-limit (not workers) is the bottleneck;
-    observed wall-time should match the configured rate.
-
-    capacity=5, refill 5 tokens / 0.5s → sustained 10 tokens/s.
-    20 tasks, each cost 1, near-instant consume. Expected:
-      - first 5 burst-consume the bucket → t ≈ 0
-      - remaining 15 paced at 10/s        → t ≈ 1.5s
-    Floor 1.2s ensures the gate is actually pacing; ceiling 2.0s leaves
-    margin for scheduling overhead.
-    """
-
-    class Instant(SingleCPUActor):
-        def consume(self, x):
-            return x
-
-    n = 20
-    with Scheduler(
-        actors=[Instant],
-        resources={"cpu": 4},
-        rate_limits={"r": RateLimit(5, per_seconds=0.5)},
-        distributed_system=ThreadedAPI,
-    ) as sch:
-        sch.refill_task_queue([SchedulerTask(i, rate_costs={"r": 1}) for i in range(n)])
-        out, elapsed = _time(sch.join)
-
-    assert sorted(out) == list(range(n))
-    assert 1.2 < elapsed < 2.0, (
-        f"rate throughput off: {elapsed:.3f}s for {n} tasks @ 10/s (expected ≈1.5s)"
     )

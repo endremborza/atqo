@@ -5,15 +5,12 @@ import pytest
 from atqo import (
     ActorBase,
     NotEnoughResources,
-    RateLimit,
     Scheduler,
     SchedulerTask,
     SingleCPUActor,
     UnknownActor,
-    UnknownRateLimit,
     UnknownResource,
 )
-from atqo.exceptions import ImpossibleRateCost
 
 
 class GoodActor(SingleCPUActor):
@@ -105,34 +102,3 @@ def test_actor_none_with_single_class_autobinds():
         sch.refill_task_queue([SchedulerTask(1)])
         out = sch.join()
     assert out == [1]
-
-
-def test_unknown_rate_limit_on_task():
-    with Scheduler(
-        actors=[GoodActor],
-        resources={"cpu": 1},
-        rate_limits={"site_a": RateLimit(5, per_seconds=1.0)},
-    ) as sch:
-        with pytest.raises(UnknownRateLimit):
-            sch.refill_task_queue(
-                [SchedulerTask(1, actor=GoodActor, rate_costs={"site_b": 1})]
-            )
-
-
-def test_rate_cost_exceeds_capacity():
-    with Scheduler(
-        actors=[GoodActor],
-        resources={"cpu": 1},
-        rate_limits={"site_a": RateLimit(5, per_seconds=1.0)},
-    ) as sch:
-        with pytest.raises(ImpossibleRateCost):
-            sch.refill_task_queue(
-                [SchedulerTask(1, actor=GoodActor, rate_costs={"site_a": 99})]
-            )
-
-
-def test_rate_limit_bad_construction():
-    with pytest.raises(ValueError):
-        RateLimit(0, per_seconds=1.0)
-    with pytest.raises(ValueError):
-        RateLimit(1, per_seconds=0)

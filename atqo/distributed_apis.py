@@ -11,12 +11,10 @@ from asyncio import Future, wrap_future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing.managers import SyncManager
-from threading import Thread
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .bases import ActorBase, DistAPIBase
 from .exceptions import ActorBroken, DistantException
-from .lock_stores import MpLockStore, ThreadLockStore
 
 if TYPE_CHECKING:
     from .core import SchedulerTask  # pragma: no cover
@@ -39,17 +37,12 @@ class MultiProcAPI(DistAPIBase):
     def __init__(self) -> None:
         mp.set_start_method("spawn", force=True)
         self.man = mp.Manager()
-        self._lock_queue = self.man.Queue(2)
-        self._lock_queue.put(self.man.Lock())
-        self._filler = Thread(target=self._fill_lock_q, name="filler", daemon=True)
-        self._filler.start()
-        self._store = MpLockStore(self.man.Lock(), self.man.dict(), self._lock_queue)
         # starting and stopping a worker block for as long as the worker takes,
         # so they run here, concurrently, and the event loop keeps serving
         self._lifecycle = ThreadPoolExecutor(thread_name_prefix="atqo-lifecycle")
 
     async def start_actor(self, actor_creator) -> ActorBase:
-        return await self._off_loop(MPActorWrap, actor_creator, self.man, self._store)
+        return await self._off_loop(MPActorWrap, actor_creator, self.man)
 
     async def stop_actor(self, actor: ActorBase) -> None:
         await self._off_loop(actor.stop)
@@ -61,24 +54,13 @@ class MultiProcAPI(DistAPIBase):
     def join(self):
         self._lifecycle.shutdown(wait=False, cancel_futures=True)
         self.man.shutdown()
-        # the filler unblocks (its manager calls raise) once the manager is
-        # down; joining it keeps a stray thread from lingering past shutdown.
-        self._filler.join(timeout=1)
 
     def _off_loop(self, fn: Callable, *args) -> Future:
         return asyncio.get_running_loop().run_in_executor(self._lifecycle, fn, *args)
 
-    def _fill_lock_q(self):
-        try:
-            while True:
-                _lock = self.man.Lock()
-                self._lock_queue.put(_lock)
-        except (EOFError, ConnectionResetError, BrokenPipeError, FileNotFoundError):
-            pass
-
 
 class MPActorWrap(ActorBase):
-    def __init__(self, actor_creator, man: SyncManager, store):
+    def __init__(self, actor_creator, man: SyncManager):
         self._in_q = man.Queue(maxsize=1)
         self._out_q = man.Queue(maxsize=1)
         # Results are awaited on a thread using this wrap's own queue proxies.
@@ -88,7 +70,7 @@ class MPActorWrap(ActorBase):
         self.pool = ThreadPoolExecutor(1)
         self._holds_task = False
         setup_q = mp.Queue()
-        args = (actor_creator, self._in_q, self._out_q, setup_q, store)
+        args = (actor_creator, self._in_q, self._out_q, setup_q)
         self.proc = mp.Process(target=_work_mp_actor, args=args)
         self.proc.start()
         # bounded so an actor that dies while constructing (e.g. an unpicklable
@@ -146,10 +128,8 @@ class DistArg:
     poison: bool = False
 
 
-def _work_mp_actor(actor_cls, in_q, out_q, setup_q, store):
+def _work_mp_actor(actor_cls, in_q, out_q, setup_q):
     _set_parent_death_signal()
-    global _GLOBAL_LOCK_STORE
-    _GLOBAL_LOCK_STORE = store
     try:
         actor: ActorBase = actor_cls()
     except Exception as e:
@@ -240,17 +220,3 @@ def _set_parent_death_signal():
             os.kill(os.getpid(), signal.SIGKILL)  # pragma: no cover
     except Exception:  # pragma: no cover
         pass
-
-
-try:
-    _GLOBAL_LOCK_STORE
-except NameError:
-    _GLOBAL_LOCK_STORE = ThreadLockStore()
-
-
-def get_lock(lock_id):
-    return _GLOBAL_LOCK_STORE.get(lock_id)
-
-
-def acquire_lock(lock_id):
-    return _GLOBAL_LOCK_STORE.acquire(lock_id)

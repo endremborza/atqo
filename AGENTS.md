@@ -1,25 +1,24 @@
 # atqo
 
-Async task-queue orchestrator with resource-aware scheduling. Actor classes declare what they consume; the scheduler holds a fixed resource pool and decides how many of each actor to run, optionally gated by token-bucket rate limits. Drives aswan's parallel collection workers; datazimmer reaches it only transitively through aswan.
+Async task-queue orchestrator with resource-aware scheduling. Actor classes declare what they consume; the scheduler holds a fixed resource pool and decides how many of each actor to run; its locks hold across every thread and process of the machine. Drives aswan's parallel collection workers; datazimmer reaches it only transitively through aswan.
 
 ## Where to look
 
 - `atqo/core.py` — the heart (the big module). `Scheduler` is the orchestrator: it runs an asyncio event loop in a **daemon thread** (`_start_loop` / `_get_loop_of_daemon`) and coordinates the rest.
   - `ActorSlot` / `_Slot` / `_to_slot` — a *slot* is an actor class bound to a resource profile and init kwargs, so one actor class can back several profiles (this is what aswan registers one-of per handler).
   - `TaskQueue`, `ActorSet` — the pending-task buffer and the live actor pool.
-  - `SchedulerTask` (a unit of work: arg + `actor=` + optional `rate_costs`) and `TaskResult`.
+  - `SchedulerTask` (a unit of work: arg + `actor=` + `allowed_fail_count`) and `TaskResult`.
 - `atqo/bases.py` — `ActorBase` (ABC, override `consume`; declare `requirements`), `SingleCPUActor` (`requirements={"cpu": 1}`), `DistAPIBase` (distribution-backend ABC: `start_actor`/`stop_actor` are coroutines, inline by default, so a backend whose lifecycle blocks moves it off the loop).
-- `atqo/distributed_apis.py` — the two backends: `SyncAPI` (in-process) and `MultiProcAPI` (subprocess workers via `MPActorWrap`), plus the worker-liveness machinery (`_recv_or_worker_died`, `_pid_alive`, `_set_parent_death_signal`, queue poisoning, and `_stop_and_exit`, the SIGTERM handler that has a busy worker stop its actor and `os._exit`) and `get_lock`/`acquire_lock`. `MultiProcAPI` starts and stops workers on its own thread pool; each `MPActorWrap` awaits results on one thread with its own manager proxies (a process pool there re-unpickles the proxies per task, and the cyclic GC then closes the connection they share mid-call).
+- `atqo/distributed_apis.py` — the two backends: `SyncAPI` (in-process) and `MultiProcAPI` (subprocess workers via `MPActorWrap`), plus the worker-liveness machinery (`_recv_or_worker_died`, `_pid_alive`, `_set_parent_death_signal`, queue poisoning, and `_stop_and_exit`, the SIGTERM handler that has a busy worker stop its actor and `os._exit`). `MultiProcAPI` starts and stops workers on its own thread pool; each `MPActorWrap` awaits results on one thread with its own manager proxies (a process pool there re-unpickles the proxies per task, and the cyclic GC then closes the connection they share mid-call).
 - `atqo/exchange.py` — resource accounting: `ResourceExchange` + `NumStore` + `BarterFinder` + `ExchangeState` decide, given the pool and live actors, how many of each slot may start. This is the scheduling brain.
-- `atqo/rate.py` — `RateLimit` (public token-bucket spec), `_Bucket`, `RateGate` (gates dispatch against time-windowed budgets).
-- `atqo/lock_stores.py` — `LockStoreBase` / `ThreadLockStore` / `MpLockStore`.
+- `atqo/locks.py` — `FileLock` (an `flock` on a descriptor each acquire opens, so threads sharing one lock exclude each other too; it pickles unheld) and `get_lock`/`acquire_lock` (a name hashed to a file in `LOCK_DIR`). Nothing in the scheduler uses them.
 - `atqo/simplified_functions.py` — the no-scheduler-boilerplate API: `parallel_map`, `parallel_consume`, `get_simp_scheduler`, `BatchProd`.
-- `atqo/exceptions.py` — the hierarchy (`SchedulerStalled`, `ImpossibleRateCost`, `NotEnoughResources(ToContinue)`, `UnknownActor/Resource/RateLimit`, `ActorListenBreaker`/`ActorBroken`) and the worker-exception transport (`DistantException`, `RemoteTraceback`).
+- `atqo/exceptions.py` — the hierarchy (`SchedulerStalled`, `NotEnoughResources(ToContinue)`, `UnknownActor/Resource`, `ActorListenBreaker`/`ActorBroken`) and the worker-exception transport (`DistantException`, `RemoteTraceback`).
 - `atqo/tests/` — one module per area; `test_hang_resistance` guards the hang invariant, `test_resize` the actor lifecycle across resizes (overlapping starts, drains of busy actors, a resize meeting a replacement, abandoned resizes, broken workers), `test_coverage_gaps` targets branches the behaviour suites don't reach, `integration/test_io.py` runs `parallel_map` against real files under both backends.
 
 ## Architecture in one sentence
 
-A `Scheduler` runs an asyncio loop on a daemon thread; a `ResourceExchange` decides how many actors of each slot (actor class + `requirements`) can run against the static `resources` pool; `SchedulerTask`s flow through a `TaskQueue`, optionally gated by token-bucket `RateGate`s, to actors backed by a `DistAPI` (in-process `SyncAPI` or subprocess `MultiProcAPI`) — and every blocking wait polls, so `cleanup()` always terminates and `stall_timeout` bounds the rest.
+A `Scheduler` runs an asyncio loop on a daemon thread; a `ResourceExchange` decides how many actors of each slot (actor class + `requirements`) can run against the static `resources` pool; `SchedulerTask`s flow through a `TaskQueue` to actors backed by a `DistAPI` (in-process `SyncAPI` or subprocess `MultiProcAPI`) — and every blocking wait polls, so `cleanup()` always terminates and `stall_timeout` bounds the rest.
 
 ## Conventions
 
@@ -33,7 +32,7 @@ A `Scheduler` runs an asyncio loop on a daemon thread; a `ResourceExchange` deci
 - **`MultiProcAPI` crosses a pickle boundary**: actors, task args, return values and raised exceptions must all pickle; closures/lambdas won't cross. A worker exception comes back as itself with the worker traceback as text in its `__cause__` (a `RemoteTraceback`), since traceback objects don't pickle.
 - **Orphan protection is Linux-specific** — `_set_parent_death_signal` uses prctl so workers die with the parent; on other platforms rely on the explicit cleanup path.
 - **Hang knobs** on `Scheduler(...)`: `task_timeout` (per-task wall clock, counts as a failure; `MPActorWrap.stop` sends a busy worker SIGTERM so its actor's `stop()` runs, and SIGKILLs it after `_WORKER_STOP_GRACE`, an idle one gets the pill), `stall_timeout` (no-progress → `SchedulerStalled`). A resize has no ceiling of its own: `_set_actor_sets` drains first (a busy surplus actor retires after its current task; an actor that breaks or times out while a pill is waiting takes the pill instead of being replaced; an actor being replaced keeps its place in the running count), then starts, and waits on the stall watch, which a start or stop under way does not feed; an abandoned resize withdraws its pills and stops the actors it had begun to start; a `MultiProcAPI` start is bounded by `_WORKER_START_TIMEOUT`.
-- **`ImpossibleRateCost` is raised at ingress** when a task's `rate_costs` exceed a bucket `capacity` — it could never run, so it fails fast rather than blocking forever.
+- **A named lock holds only among processes that agree on `LOCK_DIR`**, which follows `XDG_RUNTIME_DIR` (a cron job or a container may lack it); a lock for a path that any process may touch is a `FileLock` beside it. A blocking `acquire` has no timeout: under `MultiProcAPI` `task_timeout` still cuts a worker waiting on one, since its SIGTERM handler exits, while on a thread nothing does.
 
 ## Running
 
