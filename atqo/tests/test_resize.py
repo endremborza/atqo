@@ -10,7 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from atqo import ActorBase, ActorSlot, MultiProcAPI, Scheduler, SchedulerTask
+from atqo import (
+    ActorBase,
+    ActorBroken,
+    ActorSlot,
+    MultiProcAPI,
+    Scheduler,
+    SchedulerStalled,
+    SchedulerTask,
+)
 from atqo.distributed_apis import _RESULT_POLL, _WORKER_STOP_GRACE
 
 LIFECYCLE_SECS = 0.8
@@ -47,6 +55,18 @@ class Logged(ActorBase):
     def _write(self, event: str) -> None:
         with open(self._log, "a") as f:
             f.write(f"{self._tag} {event}\n")
+
+
+class Traced(Logged):
+    """Logged, with a slow start and its stop in the log, so a test can count
+    the actors alive at any point. A killed worker logs no stop."""
+
+    def __init__(self, log: str, tag: str, init_secs: float = 0.0) -> None:
+        time.sleep(init_secs)
+        super().__init__(log, tag)
+
+    def stop(self) -> None:
+        self._write("stop")
 
 
 class Stamp(ActorBase):
@@ -90,16 +110,23 @@ class PollingEcho(ActorBase):
         return arg.x
 
 
-def _logged_slots(log: Path, b_lim: int = 1) -> list[ActorSlot]:
+def _logged_slots(
+    log: Path, b_lim: int, cls: type[Logged] = Logged, **kwargs
+) -> list[ActorSlot]:
     return [
         ActorSlot(
-            Logged,
+            cls,
             name=n,
-            kwargs={"log": str(log), "tag": n},
+            kwargs={"log": str(log), "tag": n, **kwargs},
             requirements={"lim": lim},
         )
         for n, lim in (("A", 1), ("B", b_lim))
     ]
+
+
+def _alive(events: list[str], tag: str) -> int:
+    """Traced actors of a slot started and not stopped."""
+    return events.count(f"{tag} init") - events.count(f"{tag} stop")
 
 
 @pytest.mark.timeout(30)
@@ -217,6 +244,132 @@ def test_worker_lost_mid_task_is_replaced(tmp_path: Path):
         sch.refill_task_queue([SchedulerTask(x) for x in ["die", 1, 2]])
         out = sch.join()
     assert sorted(out, key=str) == [1, 2, "die"]
+
+
+@pytest.mark.timeout(30)
+def test_worker_lost_on_a_last_attempt_reports_actor_broken(tmp_path: Path):
+    slot = ActorSlot(
+        DiesOnce, kwargs={"marker": str(tmp_path / "died")}, requirements={"cpu": 1}
+    )
+    with Scheduler(
+        actors=[slot],
+        resources={"cpu": 1},
+        distributed_system=MultiProcAPI,
+        stall_timeout=5,
+    ) as sch:
+        sch.refill_task_queue(
+            [SchedulerTask("die", allowed_fail_count=0), SchedulerTask(1)]
+        )
+        out = sch.join()
+    assert [type(r) for r in out if isinstance(r, Exception)] == [ActorBroken]
+    assert 1 in out
+
+
+@pytest.mark.timeout(30)
+def test_resize_during_a_replacement_retires_every_surplus_actor(tmp_path: Path):
+    """Two A actors, one busy and one timing out: the switch to B arrives while
+    the timed-out actor is being replaced, and still leaves no A actor."""
+    log = tmp_path / "log"
+    short, long = BUSY_SECS / 2, BUSY_SECS * 0.9
+    with Scheduler(
+        actors=_logged_slots(log, 1, Traced, init_secs=BUSY_SECS / 2),
+        resources={"lim": 2},
+        distributed_system=MultiProcAPI,
+        task_timeout=BUSY_SECS,
+        stall_timeout=10,
+    ) as sch:
+        hung = SchedulerTask(60, actor="A", allowed_fail_count=0)
+        sch.refill_task_queue(
+            [hung, SchedulerTask(short, actor="A"), SchedulerTask(long, actor="A")]
+        )
+        out = list(sch.iter_until_n_tasks_remain(1))
+        sch.refill_task_queue([SchedulerTask(0.0, actor="B")])
+        out += sch.join()
+    assert [type(r) for r in out if isinstance(r, Exception)] == [TimeoutError]
+    assert sorted(r for r in out if isinstance(r, float)) == [0.0, short, long]
+    events = log.read_text().splitlines()
+    # the timed-out worker was killed; every other A stopped before B started
+    assert _alive(events[: events.index("B init")], "A") == 1
+
+
+@pytest.mark.timeout(30)
+def test_replacement_gives_way_to_the_slot_that_takes_its_resources(tmp_path: Path):
+    """One unit for A and B: A's only task times out, and the switch to B that
+    its result triggers finds the A actor still being replaced."""
+    log = tmp_path / "log"
+    with Scheduler(
+        actors=_logged_slots(log, 1, Traced, init_secs=BUSY_SECS / 2),
+        resources={"lim": 1},
+        distributed_system=MultiProcAPI,
+        task_timeout=BUSY_SECS,
+        stall_timeout=10,
+    ) as sch:
+        sch.refill_task_queue(
+            [
+                SchedulerTask(60, actor="A", allowed_fail_count=0),
+                SchedulerTask(0.0, actor="B"),
+            ]
+        )
+        out = sch.join()
+    assert [type(r) for r in out if isinstance(r, Exception)] == [TimeoutError]
+    assert 0.0 in out
+    events = log.read_text().splitlines()
+    assert _alive(events[: events.index("B init")], "A") == 1
+    assert "A init" not in events[events.index("B init") :]
+
+
+@pytest.mark.timeout(30)
+def test_cleanup_leaves_no_replacement_behind(tmp_path: Path):
+    """The last task times out, so the run ends while its actor is being
+    replaced: the replacement is stopped, or never started."""
+    log = tmp_path / "log"
+    slots = _logged_slots(log, 1, Traced, init_secs=BUSY_SECS / 2)
+    with Scheduler(
+        actors=slots[:1],
+        resources={"lim": 1},
+        distributed_system=MultiProcAPI,
+        task_timeout=BUSY_SECS,
+    ) as sch:
+        sch.refill_task_queue([SchedulerTask(60, actor="A", allowed_fail_count=0)])
+        out = sch.join()
+    assert [type(r) for r in out] == [TimeoutError]
+    time.sleep(BUSY_SECS)
+    assert _alive(log.read_text().splitlines(), "A") == 1
+
+
+@pytest.mark.timeout(30)
+def test_stalled_start_stops_the_actors_it_had_begun(tmp_path: Path):
+    log = tmp_path / "log"
+    slots = _logged_slots(log, 1, Traced, init_secs=BUSY_SECS)
+    with Scheduler(
+        actors=slots[:1],
+        resources={"lim": 2},
+        distributed_system=MultiProcAPI,
+        stall_timeout=BUSY_SECS / 2,
+    ) as sch:
+        with pytest.raises(SchedulerStalled):
+            sch.refill_task_queue([SchedulerTask(0.0, actor="A") for _ in range(2)])
+        time.sleep(2 * BUSY_SECS)
+        events = log.read_text().splitlines()
+        assert events.count("A init") == 2
+        assert _alive(events, "A") == 0
+
+
+@pytest.mark.timeout(30)
+def test_stalled_drain_leaves_no_pill_to_retire_a_wanted_actor(tmp_path: Path):
+    with Scheduler(
+        actors=_logged_slots(tmp_path / "log", b_lim=2),
+        resources={"lim": 2},
+        distributed_system=MultiProcAPI,
+        stall_timeout=BUSY_SECS / 2,
+    ) as sch:
+        busy = [SchedulerTask(BUSY_SECS * 1.5, actor="A") for _ in range(2)]
+        sch.refill_task_queue(busy)
+        with pytest.raises(SchedulerStalled):
+            sch.refill_task_queue([SchedulerTask(0.0, actor="B")])
+        time.sleep(2 * BUSY_SECS)
+        actors = sch._actor_sets["A"]
+        assert (actors.running_actor_count, actors.poison_queue.size) == (2, 0)
 
 
 @pytest.mark.timeout(30)

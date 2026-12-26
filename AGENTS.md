@@ -15,24 +15,24 @@ Async task-queue orchestrator with resource-aware scheduling. Actor classes decl
 - `atqo/lock_stores.py` — `LockStoreBase` / `ThreadLockStore` / `MpLockStore`.
 - `atqo/simplified_functions.py` — the no-scheduler-boilerplate API: `parallel_map`, `parallel_consume`, `get_simp_scheduler`, `BatchProd`.
 - `atqo/exceptions.py` — the hierarchy (`SchedulerStalled`, `ImpossibleRateCost`, `NotEnoughResources(ToContinue)`, `UnknownActor/Resource/RateLimit`, `ActorListenBreaker`/`ActorBroken`) and the worker-exception transport (`DistantException`, `RemoteTraceback`).
-- `atqo/tests/` — one module per area; `test_hang_resistance` guards the hang invariant, `test_resize` the actor lifecycle across resizes (overlapping starts, forced drains, broken workers), `test_coverage_gaps` targets branches the behaviour suites don't reach, `integration/test_io.py` runs `parallel_map` against real files under both backends.
+- `atqo/tests/` — one module per area; `test_hang_resistance` guards the hang invariant, `test_resize` the actor lifecycle across resizes (overlapping starts, drains of busy actors, a resize meeting a replacement, abandoned resizes, broken workers), `test_coverage_gaps` targets branches the behaviour suites don't reach, `integration/test_io.py` runs `parallel_map` against real files under both backends.
 
 ## Architecture in one sentence
 
-A `Scheduler` runs an asyncio loop on a daemon thread; a `ResourceExchange` decides how many actors of each slot (actor class + `requirements`) can run against the static `resources` pool; `SchedulerTask`s flow through a `TaskQueue`, optionally gated by token-bucket `RateGate`s, to actors backed by a `DistAPI` (in-process `SyncAPI` or subprocess `MultiProcAPI`) — and every blocking wait is bounded so `cleanup()`/`join()` always terminate.
+A `Scheduler` runs an asyncio loop on a daemon thread; a `ResourceExchange` decides how many actors of each slot (actor class + `requirements`) can run against the static `resources` pool; `SchedulerTask`s flow through a `TaskQueue`, optionally gated by token-bucket `RateGate`s, to actors backed by a `DistAPI` (in-process `SyncAPI` or subprocess `MultiProcAPI`) — and every blocking wait polls, so `cleanup()` always terminates and `stall_timeout` bounds the rest.
 
 ## Conventions
 
-- Python ≥ 3.12, type hints, `ruff` (line length 88), `uv` for env.
+- Python per `requires-python`, type hints, `ruff` (line length 88), `uv` for env.
 - No runtime dependencies: the core is stdlib (asyncio + multiprocessing). `tqdm` is imported lazily for `pbar` and ships only in the `fancy` extra.
 - Hang resistance is a hard invariant — new blocking waits must be bounded and covered by `test_hang_resistance`.
-- Coverage follows into worker processes (`concurrency` under `[tool.coverage.run]`), so worker code counts like any other. `# pragma: no cover` is only for code that cannot record: other-platform branches, and workers that die by `os._exit` or a kill, which never write their data. A worker that exits normally must be joined before the parent moves on, or its data lands after pytest-cov has combined.
+- Coverage follows into worker processes (`concurrency` under `[tool.coverage.run]`), so worker code counts like any other. `# pragma: no cover` marks code that cannot record (other-platform branches, and workers that die by `os._exit` or a kill, which never write their data) and defensive branches no test reaches. A worker that exits normally must be joined before the parent moves on, or its data lands after pytest-cov has combined.
 
 ## Known sharp edges
 
 - **`MultiProcAPI` crosses a pickle boundary**: actors, task args, return values and raised exceptions must all pickle; closures/lambdas won't cross. A worker exception comes back as itself with the worker traceback as text in its `__cause__` (a `RemoteTraceback`), since traceback objects don't pickle.
 - **Orphan protection is Linux-specific** — `_set_parent_death_signal` uses prctl so workers die with the parent; on other platforms rely on the explicit cleanup path.
-- **Hang knobs** on `Scheduler(...)`: `task_timeout` (per-task wall clock, counts as a failure), `stall_timeout` (no-progress → `SchedulerStalled`). A resize has no ceiling of its own: `_set_actor_sets` drains first (a busy surplus actor retires after its current task, a pill nobody is left to take is withdrawn by a broken actor instead of replacing it), then starts, and waits on the stall watch; a `MultiProcAPI` start is bounded by `_WORKER_START_TIMEOUT`.
+- **Hang knobs** on `Scheduler(...)`: `task_timeout` (per-task wall clock, counts as a failure), `stall_timeout` (no-progress → `SchedulerStalled`). A resize has no ceiling of its own: `_set_actor_sets` drains first (a busy surplus actor retires after its current task; an actor that breaks or times out while a pill is waiting takes the pill instead of being replaced; an actor being replaced keeps its place in the running count), then starts, and waits on the stall watch, which a start or stop under way does not feed; an abandoned resize withdraws its pills and stops the actors it had begun to start; a `MultiProcAPI` start is bounded by `_WORKER_START_TIMEOUT`.
 - **`ImpossibleRateCost` is raised at ingress** when a task's `rate_costs` exceed a bucket `capacity` — it could never run, so it fails fast rather than blocking forever.
 
 ## Running

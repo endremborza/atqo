@@ -133,10 +133,11 @@ class Scheduler:
         attempt (and may exhaust ``allowed_fail_count``).
       - A resize first retires surplus actors, an idle one at once and a busy
         one once its current task is done (which only ``task_timeout`` cuts
-        short), then starts the new ones concurrently. Starts and stops are
-        each bounded by the dist API, and there is no ceiling on the whole.
-      - ``cleanup()`` and ``join()`` always cancel listeners and stop the loop;
-        they will never wait indefinitely.
+        short), then starts the new ones. The dist API decides whether starts
+        and stops overlap and what bounds each; there is no ceiling on the
+        whole. An actor being replaced counts as running throughout.
+      - ``cleanup()`` always cancels listeners and stops the loop; ``join()``
+        first waits for the remaining results, which ``stall_timeout`` bounds.
     """
 
     def __init__(
@@ -327,8 +328,6 @@ class Scheduler:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-            # listeners already retiring are left to finish stopping their actor
-            tasks.extend(t for aset in self._actor_sets.values() for t in aset._live)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for aset in self._actor_sets.values():
@@ -515,9 +514,9 @@ class ActorSet:
 
         self.poison_queue = TaskQueue(loop)
         self._retired = asyncio.Event()
+        # a listener stays here until its last actor has stopped, so an actor
+        # that is being replaced still counts as running
         self._actor_listening_async_task_dict: dict[str, asyncio.Task] = {}
-        # every listener until it has stopped its actor, retiring ones included
-        self._live: set[asyncio.Task] = set()
         self.in_prog = 0
 
     def __repr__(self):
@@ -532,12 +531,15 @@ class ActorSet:
         stopped."""
         for _ in range(self.running_actor_count - target_count):
             self.poison_queue.queue.put_nowait(POISON_PILL)
-        while self.running_actor_count > target_count:
-            self._retired.clear()
-            await self._retired.wait()
-        retiring = self._live - set(self._actor_listening_async_task_dict.values())
-        if retiring:
-            await asyncio.wait(retiring)
+        try:
+            while self.running_actor_count > target_count:
+                self._retired.clear()
+                await self._retired.wait()
+        finally:
+            # a pill nobody took (the drain was abandoned, or an actor left
+            # without one) would retire an actor a later resize wants
+            while self._withdraw_pill():
+                pass
 
     def _withdraw_pill(self) -> bool:
         if not self.poison_queue.queue.empty():
@@ -549,12 +551,10 @@ class ActorSet:
         return False
 
     async def add_new_actor(self):
-        running_actor = await self.dist_api.start_actor(self.actor_partial)
+        running_actor = await self._start()
         listener_name = uuid.uuid1().hex
         coro = self._listen(running_actor=running_actor, name=listener_name)
         task = self._loop.create_task(coro, name=listener_name)
-        self._live.add(task)
-        task.add_done_callback(self._live.discard)
         self._actor_listening_async_task_dict[listener_name] = task
 
     @property
@@ -562,19 +562,24 @@ class ActorSet:
         return len(self._actor_listening_async_task_dict)
 
     async def _listen(self, running_actor: ActorBase, name: str):
+        """Serves tasks with one actor at a time, replacing a broken one, until
+        a pill retires it."""
         try:
-            try:
-                # a pill already waiting for a surplus actor retires this one
-                replace = await self._serve(running_actor) and not self._withdraw_pill()
-            finally:
-                self._actor_listening_async_task_dict.pop(name, None)
-                self._retired.set()
-                await self._stop(running_actor)
-            if replace:
-                await self.add_new_actor()
+            while True:
+                try:
+                    replace = await self._serve(running_actor)
+                finally:
+                    await self._stop(running_actor)
+                # a pill waiting for a surplus actor retires this one instead
+                if not replace or self._withdraw_pill():
+                    return
+                running_actor = await self._start()
         except Exception as e:  # pragma: no cover
             self._log("listener crashed", error=repr(e))
             self._result_queue.put(TaskResult(e, False, self._task_queue))
+        finally:
+            self._actor_listening_async_task_dict.pop(name, None)
+            self._retired.set()
 
     async def _serve(self, running_actor: ActorBase) -> bool:
         """Runs tasks until a pill, or until the actor must be replaced."""
@@ -590,9 +595,26 @@ class ActorSet:
             finally:
                 self.in_prog -= 1
 
-    async def _stop(self, running_actor: ActorBase):
+    async def _start(self) -> ActorBase:
+        """Starts an actor. A start cannot be interrupted, so a cancellation
+        waits for it and stops the actor it produced."""
+        start = asyncio.ensure_future(self.dist_api.start_actor(self.actor_partial))
         try:
-            await self.dist_api.stop_actor(running_actor)
+            return await asyncio.shield(start)
+        except asyncio.CancelledError:
+            await asyncio.wait([start])
+            if not start.cancelled() and start.exception() is None:
+                await self._stop(start.result())
+            raise
+
+    async def _stop(self, running_actor: ActorBase):
+        """Stops an actor; a cancellation waits for the stop to end."""
+        stop = asyncio.ensure_future(self.dist_api.stop_actor(running_actor))
+        try:
+            await asyncio.shield(stop)
+        except asyncio.CancelledError:
+            await asyncio.wait([stop])
+            raise
         except Exception as e:  # pragma: no cover
             self._log("actor stop failed", error=repr(e))
 
