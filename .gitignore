@@ -117,3 +117,8 @@ dmypy.json
 .idea
 .vscode
 dask-worker-space/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+draft*.ipynb
+/prof/
