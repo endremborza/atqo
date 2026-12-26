@@ -127,6 +127,10 @@ class MPActorWrap(ActorBase):
             out = _recv_or_worker_died(self._out_q, self.proc.pid)
         except (OSError, EOFError, RuntimeError) as e:
             raise ActorBroken(f"worker process {self.proc.pid}: {e!r}") from e
+        except BaseException:
+            # the worker never took the task, or answered what does not unpickle
+            self._holds_task = False
+            raise
         self._holds_task = False
         return out
 
