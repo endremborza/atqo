@@ -102,15 +102,41 @@ def _to_slot(entry: Union[type[ActorBase], partial, ActorSlot]) -> _Slot:
     return _Slot(cls.__name__, creator, dict(cls.requirements))
 
 
+class _StallWatch:
+    """Raises ``SchedulerStalled`` once ``progress()`` has stayed the same for
+    ``timeout`` seconds; never, if ``timeout`` is None."""
+
+    def __init__(self, timeout: Optional[float], progress: Callable[[], dict]):
+        self._timeout = timeout
+        self._progress = progress
+        self.reset()
+
+    def reset(self) -> None:
+        self._seen = self._progress()
+        self._since = time.monotonic()
+
+    def check(self) -> None:
+        current = self._progress()
+        if current != self._seen:
+            self._seen, self._since = current, time.monotonic()
+        elif self._timeout is not None:
+            if time.monotonic() - self._since > self._timeout:
+                raise SchedulerStalled(f"no progress for {self._timeout}s; {current}")
+
+
 class Scheduler:
     """Resource-aware async task scheduler.
 
     Hang protection:
       - All blocking waits use ``poll_interval`` and re-check exit conditions.
       - If ``stall_timeout`` is set, no progress for that long raises
-        ``SchedulerStalled``.
+        ``SchedulerStalled``, whether waiting on results or on a resize.
       - If ``task_timeout`` is set, individual tasks taking longer fail their
         attempt (and may exhaust ``allowed_fail_count``).
+      - A resize first retires surplus actors, an idle one at once and a busy
+        one once its current task is done (which only ``task_timeout`` cuts
+        short), then starts the new ones concurrently. Starts and stops are
+        each bounded by the dist API, and there is no ceiling on the whole.
       - ``cleanup()`` and ``join()`` always cancel listeners and stop the loop;
         they will never wait indefinitely.
     """
@@ -263,8 +289,7 @@ class Scheduler:
     def iter_until_n_tasks_remain(self, remaining_tasks: int = 0):
         if self._closed:
             return
-        last_progress = time.monotonic()
-        last_seen = (self._in_progress_or_queued, self.queued_task_count)
+        stall = self._stall_watch()
         while True:
             if (
                 self._in_progress_or_queued <= remaining_tasks
@@ -274,20 +299,9 @@ class Scheduler:
             try:
                 tr = self._result_queue.get(timeout=self._poll_interval)
             except Empty:
-                current = (self._in_progress_or_queued, self.queued_task_count)
-                if current != last_seen:
-                    last_seen = current
-                    last_progress = time.monotonic()
-                elif self._stall_timeout is not None:
-                    if time.monotonic() - last_progress > self._stall_timeout:
-                        raise SchedulerStalled(
-                            f"no progress for {self._stall_timeout}s; "
-                            f"in_progress_or_queued={current[0]}, "
-                            f"queued={current[1]}"
-                        )
+                stall.check()
                 continue
-            last_progress = time.monotonic()
-            last_seen = (self._in_progress_or_queued, self.queued_task_count)
+            stall.reset()
             if (tr.source_queue.size == 0) and (self.queued_task_count > 0):
                 self._reorganize_actors()
             yield tr.value
@@ -376,6 +390,16 @@ class Scheduler:
                 f"task.actor={actor!r} not registered; have {list(self._slots)}"
             )
         return key
+
+    def _stall_watch(self) -> _StallWatch:
+        return _StallWatch(self._stall_timeout, self._progress)
+
+    def _progress(self) -> dict[str, int]:
+        return {
+            "in_progress_or_queued": self._in_progress_or_queued,
+            "queued": self.queued_task_count,
+            "actors": self._running_consumer_count,
+        }
 
     def _log(self, msg, **kwargs):
         if self._verbose:
