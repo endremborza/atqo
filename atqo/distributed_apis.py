@@ -6,6 +6,7 @@ import queue
 import signal
 import sys
 import time
+import traceback
 from asyncio import Future, wrap_future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,8 +24,8 @@ if TYPE_CHECKING:
 # Poll interval for blocking queue reads, so a worker that died without
 # answering is noticed promptly rather than blocking a get() forever; how long a
 # worker may take to construct its actor before it counts as hung and is
-# killed; and the grace an idle worker gets to exit on poison before it is
-# force-killed.
+# killed; and the grace a worker gets to stop its actor and exit, on poison when
+# idle or on SIGTERM when busy, before it is force-killed.
 _RESULT_POLL = 0.2
 _WORKER_START_TIMEOUT = 120.0
 _WORKER_STOP_GRACE = 5.0
@@ -108,9 +109,13 @@ class MPActorWrap(ActorBase):
 
     def stop(self):
         try:
-            # a worker holding a task reads its queue again only once it is done
-            if self.proc.is_alive() and not self._holds_task:
-                self._in_q.put_nowait(DistArg(None, True))
+            if self.proc.is_alive():
+                # a worker holding a task reads its queue again only once it is
+                # done, so SIGTERM interrupts the task to stop the actor
+                if self._holds_task:
+                    self.proc.terminate()
+                else:
+                    self._in_q.put_nowait(DistArg(None, True))
                 self.proc.join(timeout=_WORKER_STOP_GRACE)
         finally:
             if self.proc.is_alive():
@@ -150,10 +155,12 @@ def _work_mp_actor(actor_cls, in_q, out_q, setup_q, store):
     except Exception as e:
         setup_q.put(e)
         return
+    signal.signal(signal.SIGTERM, lambda *_: _stop_and_exit(actor))
     setup_q.put(0)
     while True:
         arg: DistArg = in_q.get()
         if arg.poison:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             actor.stop()
             return
         try:
@@ -161,6 +168,22 @@ def _work_mp_actor(actor_cls, in_q, out_q, setup_q, store):
         except Exception as e:
             res = DistantException.wrap(e)
         out_q.put(res)
+
+
+def _stop_and_exit(actor: ActorBase) -> None:  # pragma: no cover
+    """A worker's SIGTERM: stop the actor, interrupting its task, and exit at
+    once, so no handler in the task's code can keep the worker alive."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    code = 0
+    try:
+        actor.stop()
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
 
 
 def _recv_or_worker_died(q, worker_pid: int, timeout: Optional[float] = None):

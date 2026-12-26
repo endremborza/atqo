@@ -2,6 +2,8 @@
 silent crashes, missing progress, impossible tasks, hung actor starts."""
 
 import os
+import signal
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -38,6 +40,38 @@ class HangsInInit(ActorBase):  # pragma: no cover
 
     def consume(self, x):
         return x
+
+
+class OwnsAChild(ActorBase):  # pragma: no cover
+    """Starts a child process with its worker and ends it in stop; the child's
+    pid goes on a line of pid_file."""
+
+    def __init__(self, pid_file: str) -> None:
+        self._child = subprocess.Popen(["sleep", "60"])
+        with open(pid_file, "a") as f:
+            f.write(f"{self._child.pid}\n")
+
+    def consume(self, secs: float) -> float:
+        time.sleep(secs)
+        return secs
+
+    def stop(self) -> None:
+        self._child.kill()
+        self._child.wait()
+
+
+class IgnoresSigterm(ActorBase):  # pragma: no cover
+    def __init__(self, pid_file: str) -> None:
+        with open(pid_file, "a") as f:
+            f.write(f"{os.getpid()}\n")
+
+    def consume(self, x):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        threading.Event().wait()
+
+
+def _pids(pid_file: Path) -> list[int]:
+    return [int(line) for line in pid_file.read_text().split()]
 
 
 @pytest.mark.timeout(5)
@@ -145,6 +179,45 @@ def test_hung_worker_start_fails_and_its_worker_is_killed(tmp_path, monkeypatch)
         with pytest.raises(TimeoutError):
             sch.refill_task_queue([SchedulerTask(1)])
     assert not _pid_alive(int(pid_file.read_text()))
+
+
+@pytest.mark.timeout(15)
+def test_a_timed_out_worker_runs_its_actors_stop(tmp_path):
+    """A task timeout interrupts its busy worker to stop the actor, so what the
+    actor started does not outlive it."""
+    pid_file = tmp_path / "pids"
+    slot = ActorSlot(
+        OwnsAChild, kwargs={"pid_file": str(pid_file)}, requirements={"cpu": 1}
+    )
+    with Scheduler(
+        actors=[slot],
+        resources={"cpu": 1},
+        distributed_system=MultiProcAPI,
+        task_timeout=0.5,
+    ) as sch:
+        sch.refill_task_queue([SchedulerTask(60.0, allowed_fail_count=0)])
+        out = sch.join()
+    assert [type(r) for r in out] == [TimeoutError]
+    assert not any(_pid_alive(pid) for pid in _pids(pid_file))
+
+
+@pytest.mark.timeout(15)
+def test_a_worker_ignoring_sigterm_is_killed_after_the_grace(tmp_path, monkeypatch):
+    monkeypatch.setattr("atqo.distributed_apis._WORKER_STOP_GRACE", 0.5)
+    pid_file = tmp_path / "pids"
+    slot = ActorSlot(
+        IgnoresSigterm, kwargs={"pid_file": str(pid_file)}, requirements={"cpu": 1}
+    )
+    with Scheduler(
+        actors=[slot],
+        resources={"cpu": 1},
+        distributed_system=MultiProcAPI,
+        task_timeout=0.5,
+    ) as sch:
+        sch.refill_task_queue([SchedulerTask(1, allowed_fail_count=0)])
+        out = sch.join()
+    assert [type(r) for r in out] == [TimeoutError]
+    assert not _pid_alive(_pids(pid_file)[0])
 
 
 @pytest.mark.timeout(10)

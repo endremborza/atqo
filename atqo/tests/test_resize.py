@@ -59,7 +59,7 @@ class Logged(ActorBase):
 
 class Traced(Logged):
     """Logged, with a slow start and its stop in the log, so a test can count
-    the actors alive at any point. A killed worker logs no stop."""
+    the actors alive at any point; a timed-out worker logs its stop too."""
 
     def __init__(self, log: str, tag: str, init_secs: float = 0.0) -> None:
         time.sleep(init_secs)
@@ -204,8 +204,8 @@ def test_drained_busy_actors_finish_their_tasks_before_the_switch(
 def test_tasks_timing_out_during_a_drain_fail_and_free_their_slots(
     tmp_path: Path, busy: int
 ):
-    """A task timeout during a drain is reported and its worker killed without
-    a stop grace; the drain wants its slot, so the actor is not replaced."""
+    """A task timeout during a drain is reported and its worker stopped without
+    waiting for the task; the drain wants its slot, so the actor is not replaced."""
     log = tmp_path / "log"
     with Scheduler(
         actors=_logged_slots(log, b_lim=busy),
@@ -288,8 +288,8 @@ def test_resize_during_a_replacement_retires_every_surplus_actor(tmp_path: Path)
     assert [type(r) for r in out if isinstance(r, Exception)] == [TimeoutError]
     assert sorted(r for r in out if isinstance(r, float)) == [0.0, short, long]
     events = log.read_text().splitlines()
-    # the timed-out worker was killed; every other A stopped before B started
-    assert _alive(events[: events.index("B init")], "A") == 1
+    # every A, the timed-out one included, stopped before B started
+    assert _alive(events[: events.index("B init")], "A") == 0
 
 
 @pytest.mark.timeout(30)
@@ -314,7 +314,7 @@ def test_replacement_gives_way_to_the_slot_that_takes_its_resources(tmp_path: Pa
     assert [type(r) for r in out if isinstance(r, Exception)] == [TimeoutError]
     assert 0.0 in out
     events = log.read_text().splitlines()
-    assert _alive(events[: events.index("B init")], "A") == 1
+    assert _alive(events[: events.index("B init")], "A") == 0
     assert "A init" not in events[events.index("B init") :]
 
 
@@ -334,7 +334,7 @@ def test_cleanup_leaves_no_replacement_behind(tmp_path: Path):
         out = sch.join()
     assert [type(r) for r in out] == [TimeoutError]
     time.sleep(BUSY_SECS)
-    assert _alive(log.read_text().splitlines(), "A") == 1
+    assert _alive(log.read_text().splitlines(), "A") == 0
 
 
 @pytest.mark.timeout(30)
