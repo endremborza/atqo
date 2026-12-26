@@ -1,17 +1,24 @@
 """Each test here MUST terminate. They probe the worst-case scheduler paths:
-silent crashes, missing progress, impossible tasks, force-cancel."""
+silent crashes, missing progress, impossible tasks, hung actor starts."""
 
+import os
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from atqo import (
+    ActorBase,
+    ActorSlot,
+    MultiProcAPI,
     Scheduler,
     SchedulerStalled,
     SchedulerTask,
     SingleCPUActor,
     SyncAPI,
 )
+from atqo.distributed_apis import _pid_alive
 
 
 class Echo(SingleCPUActor):
@@ -22,6 +29,15 @@ class Echo(SingleCPUActor):
 class AlwaysFails(SingleCPUActor):
     def consume(self, x):
         raise RuntimeError(f"nope: {x}")
+
+
+class HangsInInit(ActorBase):  # pragma: no cover
+    def __init__(self, pid_file: str) -> None:
+        Path(pid_file).write_text(str(os.getpid()))
+        threading.Event().wait()
+
+    def consume(self, x):
+        return x
 
 
 @pytest.mark.timeout(5)
@@ -116,3 +132,39 @@ def test_context_manager_cleans_up_on_exception():
     except RuntimeError:
         pass
     assert sch._closed
+
+
+@pytest.mark.timeout(10)
+def test_hung_worker_start_fails_and_its_worker_is_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr("atqo.distributed_apis._WORKER_START_TIMEOUT", 1.0)
+    pid_file = tmp_path / "pid"
+    slot = ActorSlot(
+        HangsInInit, kwargs={"pid_file": str(pid_file)}, requirements={"cpu": 1}
+    )
+    with Scheduler(
+        actors=[slot], resources={"cpu": 1}, distributed_system=MultiProcAPI
+    ) as sch:
+        with pytest.raises(TimeoutError):
+            sch.refill_task_queue([SchedulerTask(1)])
+    assert not _pid_alive(int(pid_file.read_text()))
+
+
+@pytest.mark.timeout(10)
+def test_actor_start_wedging_the_loop_raises_stalled():
+    release = threading.Event()
+
+    class BlocksInInit(SingleCPUActor):
+        def __init__(self):
+            release.wait()
+
+        def consume(self, x):  # pragma: no cover
+            return x
+
+    with Scheduler(
+        actors=[BlocksInInit], resources={"cpu": 1}, stall_timeout=0.5
+    ) as sch:
+        try:
+            with pytest.raises(SchedulerStalled):
+                sch.refill_task_queue([SchedulerTask(1)])
+        finally:
+            release.set()

@@ -31,6 +31,10 @@ class SingleCPUActor(ActorBase):
 
 
 class DistAPIBase(ABC):
+    """Runs actors for the scheduler. The defaults start, stop and run actors
+    inline on the event loop thread; a backend whose calls block overrides
+    them to run elsewhere."""
+
     @property
     def exception(self):
         return Exception
@@ -38,13 +42,11 @@ class DistAPIBase(ABC):
     def join(self):
         pass
 
-    @staticmethod
-    def kill(actor: ActorBase):
-        actor.stop()
-
-    @staticmethod
-    def get_running_actor(actor_creator) -> ActorBase:
+    async def start_actor(self, actor_creator) -> ActorBase:
         return actor_creator()
+
+    async def stop_actor(self, actor: ActorBase) -> None:
+        actor.stop()
 
     @staticmethod
     def get_future(actor: ActorBase, next_task: "SchedulerTask") -> Future:

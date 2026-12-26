@@ -237,56 +237,6 @@ def test_task_timeout_retried_then_fails():
     assert isinstance(out[0], TimeoutError)
 
 
-def test_drain_to_with_busy_actor_directly():
-    """Exercise drain_to's force-cancel path against a listener that's
-    awaiting an unfulfillable future, without going through MultiProcAPI's
-    stop sequence (which itself can hang on subprocess-pool shutdown).
-
-    We drive ActorSet.drain_to directly with a synthetic actor whose
-    ``consume`` returns a never-resolving future, then run drain_to in the
-    scheduler's loop and assert it terminates."""
-    import asyncio as _asyncio
-
-    class StuckFuture(SingleCPUActor):
-        def consume(self, x):  # pragma: no cover
-            return x
-
-    with Scheduler(
-        actors=[StuckFuture],
-        resources={"cpu": 1},
-        poison_timeout=0.3,
-    ) as sch:
-        aset = sch._actor_sets["StuckFuture"]
-        # Hand-craft a listener task that will never resolve and never check
-        # for cancellation cooperatively.
-        never = sch._loop.create_future()
-
-        async def _fake_listen():
-            try:
-                await never
-            except _asyncio.CancelledError:
-                return
-
-        fut_setup = _asyncio.run_coroutine_threadsafe(
-            _spawn_fake(aset, _fake_listen()), sch._loop
-        )
-        fut_setup.result(timeout=2)
-        assert aset.running_actor_count == 1
-
-        # Now drain — poison won't be picked up; force-cancel must fire.
-        drain_fut = _asyncio.run_coroutine_threadsafe(aset.drain_to(0), sch._loop)
-        drain_fut.result(timeout=3)
-        assert aset.running_actor_count == 0
-
-
-async def _spawn_fake(aset, coro):
-    import uuid as _uuid
-
-    name = _uuid.uuid1().hex
-    task = aset._loop.create_task(coro, name=name)
-    aset._actor_listening_async_task_dict[name] = task
-
-
 @pytest.mark.timeout(20)
 def test_multiproc_distant_exception_unwraps():
     with Scheduler(

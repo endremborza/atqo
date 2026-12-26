@@ -1,27 +1,32 @@
+import asyncio
 import ctypes
 import multiprocessing as mp
 import os
 import queue
 import signal
 import sys
+import time
 from asyncio import Future, wrap_future
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing.managers import SyncManager
 from threading import Thread
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .bases import ActorBase, DistAPIBase
-from .exceptions import DistantException
+from .exceptions import ActorBroken, DistantException
 from .lock_stores import MpLockStore, ThreadLockStore
 
 if TYPE_CHECKING:
     from .core import SchedulerTask  # pragma: no cover
 
 # Poll interval for blocking queue reads, so a worker that died without
-# answering is noticed promptly rather than blocking a get() forever; and the
-# grace a worker gets to exit on poison before it is force-killed.
+# answering is noticed promptly rather than blocking a get() forever; how long a
+# worker may take to construct its actor before it counts as hung and is
+# killed; and the grace an idle worker gets to exit on poison before it is
+# force-killed.
 _RESULT_POLL = 0.2
+_WORKER_START_TIMEOUT = 120.0
 _WORKER_STOP_GRACE = 5.0
 
 
@@ -38,19 +43,29 @@ class MultiProcAPI(DistAPIBase):
         self._filler = Thread(target=self._fill_lock_q, name="filler", daemon=True)
         self._filler.start()
         self._store = MpLockStore(self.man.Lock(), self.man.dict(), self._lock_queue)
+        # starting and stopping a worker block for as long as the worker takes,
+        # so they run here, concurrently, and the event loop keeps serving
+        self._lifecycle = ThreadPoolExecutor(thread_name_prefix="atqo-lifecycle")
 
-    def get_running_actor(self, actor_creator) -> "ActorBase":
-        return MPActorWrap(actor_creator, self.man, self._store)
+    async def start_actor(self, actor_creator) -> ActorBase:
+        return await self._off_loop(MPActorWrap, actor_creator, self.man, self._store)
+
+    async def stop_actor(self, actor: ActorBase) -> None:
+        await self._off_loop(actor.stop)
 
     @staticmethod
     def get_future(actor: ActorBase, next_task: "SchedulerTask") -> Future:
         return wrap_future(actor.consume(next_task.argument))
 
     def join(self):
+        self._lifecycle.shutdown(wait=False, cancel_futures=True)
         self.man.shutdown()
         # the filler unblocks (its manager calls raise) once the manager is
         # down; joining it keeps a stray thread from lingering past shutdown.
         self._filler.join(timeout=1)
+
+    def _off_loop(self, fn: Callable, *args) -> Future:
+        return asyncio.get_running_loop().run_in_executor(self._lifecycle, fn, *args)
 
     def _fill_lock_q(self):
         try:
@@ -63,38 +78,57 @@ class MultiProcAPI(DistAPIBase):
 
 class MPActorWrap(ActorBase):
     def __init__(self, actor_creator, man: SyncManager, store):
-        self._inner_actor = actor_creator
         self._in_q = man.Queue(maxsize=1)
         self._out_q = man.Queue(maxsize=1)
-        self.pool = ProcessPoolExecutor(1)
-        _setup_q = mp.Queue()
-        _args = (actor_creator, self._in_q, self._out_q, _setup_q, store)
-        self.proc = mp.Process(target=_work_mp_actor, args=_args)
+        # Results are awaited on a thread using this wrap's own queue proxies.
+        # A process that unpickles a fresh proxy of the same queue for every
+        # task closes the connection all its proxies share once the cyclic GC
+        # collects an earlier copy, breaking whichever call is in flight.
+        self.pool = ThreadPoolExecutor(1)
+        self._holds_task = False
+        setup_q = mp.Queue()
+        args = (actor_creator, self._in_q, self._out_q, setup_q, store)
+        self.proc = mp.Process(target=_work_mp_actor, args=args)
         self.proc.start()
         # bounded so an actor that dies while constructing (e.g. an unpicklable
-        # arg, an import blowing up) surfaces instead of hanging this get().
-        res = _recv_or_worker_died(_setup_q, self.proc.pid)
+        # arg, an import blowing up) surfaces instead of hanging this get(),
+        # and one that never finishes constructing is killed.
+        try:
+            res = _recv_or_worker_died(setup_q, self.proc.pid, _WORKER_START_TIMEOUT)
+        except TimeoutError:
+            self.proc.kill()
+            self.proc.join(timeout=_WORKER_STOP_GRACE)
+            raise
         if isinstance(res, Exception):
             self.proc.join(timeout=_WORKER_STOP_GRACE)
             raise res
 
     def consume(self, task_arg):
-        return self.pool.submit(
-            _add_task_mp, task_arg, self._in_q, self._out_q, self.proc.pid
-        )
+        return self.pool.submit(self._call, task_arg)
 
     def stop(self):
         try:
-            self.pool.submit(_poison_queue, self._in_q)
-        except RuntimeError:  # pool already shut down
-            pass
-        self.proc.join(timeout=_WORKER_STOP_GRACE)
-        if self.proc.is_alive():
-            self.proc.kill()
-            self.proc.join(timeout=_WORKER_STOP_GRACE)
-        # safe now: a result wait blocked on a dead worker unblocks via the
-        # liveness check in _add_task_mp, so wait=True can't hang here.
-        self.pool.shutdown(wait=True, cancel_futures=True)
+            # a worker holding a task reads its queue again only once it is done
+            if self.proc.is_alive() and not self._holds_task:
+                self._in_q.put_nowait(DistArg(None, True))
+                self.proc.join(timeout=_WORKER_STOP_GRACE)
+        finally:
+            if self.proc.is_alive():
+                self.proc.kill()
+                self.proc.join(timeout=_WORKER_STOP_GRACE)
+            # safe now: a result wait blocked on a dead worker unblocks via the
+            # liveness check in _call, so wait=True can't hang here.
+            self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def _call(self, task_arg):
+        self._holds_task = True
+        try:
+            self._in_q.put(DistArg(task_arg))
+            out = _recv_or_worker_died(self._out_q, self.proc.pid)
+        except (OSError, EOFError, RuntimeError) as e:
+            raise ActorBroken(f"worker process {self.proc.pid}: {e!r}") from e
+        self._holds_task = False
+        return out
 
 
 @dataclass
@@ -125,15 +159,12 @@ def _work_mp_actor(actor_cls, in_q, out_q, setup_q, store):
         out_q.put(res)
 
 
-def _add_task_mp(task_arg, in_q: mp.Queue, out_q: mp.Queue, worker_pid: int):
-    in_q.put(DistArg(task_arg))
-    return _recv_or_worker_died(out_q, worker_pid)
-
-
-def _recv_or_worker_died(q, worker_pid: int):
+def _recv_or_worker_died(q, worker_pid: int, timeout: Optional[float] = None):
     """Block on ``q`` but give up if the worker process is gone, so a crashed
     worker (segfault, OOM, os._exit) surfaces as an error instead of an
-    indefinite hang on a result that will never arrive."""
+    indefinite hang on a result that will never arrive; with ``timeout``, also
+    once the worker has been silent that long."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         try:
             return q.get(timeout=_RESULT_POLL)
@@ -141,6 +172,10 @@ def _recv_or_worker_died(q, worker_pid: int):
             if not _pid_alive(worker_pid):
                 raise RuntimeError(
                     f"worker process {worker_pid} died without responding"
+                ) from None
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"worker process {worker_pid} gave no answer within {timeout}s"
                 ) from None
 
 
@@ -178,10 +213,6 @@ def _set_parent_death_signal():
             os.kill(os.getpid(), signal.SIGKILL)  # pragma: no cover
     except Exception:  # pragma: no cover
         pass
-
-
-def _poison_queue(in_q: mp.Queue):
-    in_q.put(DistArg(None, True))
 
 
 try:

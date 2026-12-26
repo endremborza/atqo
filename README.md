@@ -95,7 +95,8 @@ SchedulerTask(url, actor=LoggedInBrowser)
 Blocking waits in the scheduler re-check their exit conditions on a poll interval rather than blocking indefinitely. Optional knobs on `Scheduler(...)`:
 
 - `task_timeout`: per-task wall-clock cap. Exceeded attempts fail like any exception (count against `allowed_fail_count`).
-- `stall_timeout`: if no progress for this long, raise `SchedulerStalled`. This also bounds the task-enqueue wait — without it, enqueuing onto a wedged event loop can block indefinitely (`_put_timeout` defaults to `None`).
-- `poison_timeout`: how long graceful actor drain waits before force-cancel (default 5s).
+- `stall_timeout`: if no progress (a task taken or finished, an actor started or stopped) for this long, raise `SchedulerStalled`, whether waiting on results or on a resize. This also bounds the task-enqueue wait — without it, enqueuing onto a wedged event loop can block indefinitely (`_put_timeout` defaults to `None`).
+
+A resize never cuts a task short. It first retires the surplus actors, an idle one at once and a busy one once its current task is done (a hung task is still bounded by `task_timeout` and `stall_timeout`), and only then starts the new ones, so the resource pool is never oversubscribed. Stops overlap and starts overlap, so each phase lasts as long as its slowest actor rather than their sum, and a resize has no fixed ceiling of its own. Under `MultiProcAPI` this happens off the event loop, so the other actors keep working meanwhile; a worker that has not finished constructing its actor within `_WORKER_START_TIMEOUT` is killed and the resize raises `TimeoutError`. A worker that dies mid-task, or whose channel breaks, is replaced, and the attempt counts against `allowed_fail_count`.
 
 `cleanup()` and `join()` always terminate; they cancel listeners and stop the event loop unconditionally.

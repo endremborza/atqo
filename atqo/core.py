@@ -12,8 +12,8 @@ from typing import Any, Callable, Iterable, Optional, Union
 from .bases import ActorBase, DistAPIBase
 from .distributed_apis import SyncAPI
 from .exceptions import (
+    ActorBroken,
     ActorListenBreaker,
-    ActorPoisoned,
     DistantException,
     NotEnoughResources,
     NotEnoughResourcesToContinue,
@@ -27,8 +27,6 @@ from .utils import dic_val_filt
 
 POISON_PILL = None
 DEFAULT_POLL_INTERVAL = 0.05
-DEFAULT_POISON_TIMEOUT = 5.0
-ACTOR_RESIZE_TIMEOUT_MULTIPLIER = 6
 
 
 def _start_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -150,7 +148,6 @@ class Scheduler:
         task_timeout: Optional[float] = None,
         stall_timeout: Optional[float] = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
-        poison_timeout: float = DEFAULT_POISON_TIMEOUT,
         verbose: bool = False,
     ) -> None:
         actors = list(actors or [])
@@ -188,7 +185,6 @@ class Scheduler:
         self._task_timeout = task_timeout
         self._stall_timeout = stall_timeout
         self._poll_interval = poll_interval
-        self._poison_timeout = poison_timeout
         self._put_timeout = stall_timeout
         self._verbose = verbose
 
@@ -208,7 +204,6 @@ class Scheduler:
                 self._loop,
                 self._rate_gate,
                 self._task_timeout,
-                self._poison_timeout,
                 self._verbose,
             )
             for name, slot in slots.items()
@@ -332,6 +327,8 @@ class Scheduler:
             for t in tasks:
                 if not t.done():
                     t.cancel()
+            # listeners already retiring are left to finish stopping their actor
+            tasks.extend(t for aset in self._actor_sets.values() for t in aset._live)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for aset in self._actor_sets.values():
@@ -425,26 +422,30 @@ class Scheduler:
             )
 
     def _set_actor_sets(self, ideals: dict):
-        runs = [
-            run
-            for cls, n in ideals.items()
-            for run in self._actor_sets[cls].set_running_actors_to(n)
-        ]
-        if not runs:
+        targets = [(self._actor_sets[cls], n) for cls, n in ideals.items()]
+        if all(aset.running_actor_count == n for aset, n in targets):
             return
 
         async def _run_all():
-            return await asyncio.gather(*runs, return_exceptions=True)
+            # surplus actors give their resources back before new ones take them
+            drains = (a.drain_to(n) for a, n in targets if n < a.running_actor_count)
+            drained = await asyncio.gather(*drains, return_exceptions=True)
+            starts = (
+                a.add_new_actor()
+                for a, n in targets
+                for _ in range(a.running_actor_count, n)
+            )
+            return drained + await asyncio.gather(*starts, return_exceptions=True)
 
         fut = asyncio.run_coroutine_threadsafe(_run_all(), loop=self._loop)
+        stall = self._stall_watch()
         try:
-            results = fut.result(
-                timeout=self._poison_timeout * ACTOR_RESIZE_TIMEOUT_MULTIPLIER
-            )
-        except Exception:  # pragma: no cover
+            while not cf.wait([fut], timeout=self._poll_interval).done:
+                stall.check()
+        except BaseException:
             fut.cancel()
             raise
-        for r in results:
+        for r in fut.result():
             if isinstance(r, BaseException):
                 raise r
 
@@ -500,7 +501,6 @@ class ActorSet:
         loop: asyncio.AbstractEventLoop,
         rate_gate: RateGate,
         task_timeout: Optional[float],
-        poison_timeout: float,
         debug: bool,
     ) -> None:
         self.actor_partial = actor_partial
@@ -511,12 +511,13 @@ class ActorSet:
         self._loop = loop
         self._rate_gate = rate_gate
         self._task_timeout = task_timeout
-        self._poison_timeout = poison_timeout
         self._debug = debug
 
         self.poison_queue = TaskQueue(loop)
-        self._poisoning_done_future = loop.create_future()
+        self._retired = asyncio.Event()
         self._actor_listening_async_task_dict: dict[str, asyncio.Task] = {}
+        # every listener until it has stopped its actor, retiring ones included
+        self._live: set[asyncio.Task] = set()
         self.in_prog = 0
 
     def __repr__(self):
@@ -525,39 +526,35 @@ class ActorSet:
             f"running={self.running_actor_count}, in_prog={self.in_prog})"
         )
 
-    def set_running_actors_to(self, target_count):
-        if target_count < self.running_actor_count:
-            yield self.drain_to(target_count)
-        elif target_count > self.running_actor_count:
-            for _ in range(self.running_actor_count, target_count):
-                yield self.add_new_actor()
-
     async def drain_to(self, target_count: int):
+        """Poison the surplus actors: an idle one retires at once, a busy one
+        once its current task is done. Returns when every retired actor has
+        stopped."""
+        for _ in range(self.running_actor_count - target_count):
+            self.poison_queue.queue.put_nowait(POISON_PILL)
         while self.running_actor_count > target_count:
-            await self.poison_queue.queue.put(POISON_PILL)
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(self._poisoning_done_future),
-                    timeout=self._poison_timeout,
-                )
-            except asyncio.TimeoutError:
-                self._force_cancel_one()
-                self._poisoning_done_future.cancel()
-            self._poisoning_done_future = self._loop.create_future()
+            self._retired.clear()
+            await self._retired.wait()
+        retiring = self._live - set(self._actor_listening_async_task_dict.values())
+        if retiring:
+            await asyncio.wait(retiring)
 
-    def _force_cancel_one(self):
-        if not self._actor_listening_async_task_dict:
-            return
-        _, task = self._actor_listening_async_task_dict.popitem()
-        task.cancel()
+    def _withdraw_pill(self) -> bool:
+        if not self.poison_queue.queue.empty():
+            self.poison_queue.queue.get_nowait()
+            return True
+        if self.poison_queue.done():
+            self.poison_queue.pop()
+            return True
+        return False
 
     async def add_new_actor(self):
-        running_actor = self.dist_api.get_running_actor(
-            actor_creator=self.actor_partial
-        )
+        running_actor = await self.dist_api.start_actor(self.actor_partial)
         listener_name = uuid.uuid1().hex
         coro = self._listen(running_actor=running_actor, name=listener_name)
         task = self._loop.create_task(coro, name=listener_name)
+        self._live.add(task)
+        task.add_done_callback(self._live.discard)
         self._actor_listening_async_task_dict[listener_name] = task
 
     @property
@@ -566,31 +563,38 @@ class ActorSet:
 
     async def _listen(self, running_actor: ActorBase, name: str):
         try:
-            while True:
-                next_task, src_q = await self._get_next_task()
-                try:
-                    self.in_prog += 1
-                    await self._process_task(running_actor, next_task, src_q)
-                except ActorListenBreaker as e:
-                    await self._end_actor(running_actor, e, name)
-                    return
-                finally:
-                    self.in_prog -= 1
-        except asyncio.CancelledError:
-            self._safe_kill(running_actor)
-            return
+            try:
+                # a pill already waiting for a surplus actor retires this one
+                replace = await self._serve(running_actor) and not self._withdraw_pill()
+            finally:
+                self._actor_listening_async_task_dict.pop(name, None)
+                self._retired.set()
+                await self._stop(running_actor)
+            if replace:
+                await self.add_new_actor()
         except Exception as e:  # pragma: no cover
             self._log("listener crashed", error=repr(e))
             self._result_queue.put(TaskResult(e, False, self._task_queue))
-            self._safe_kill(running_actor)
-            self._actor_listening_async_task_dict.pop(name, None)
-            return
 
-    def _safe_kill(self, running_actor):
+    async def _serve(self, running_actor: ActorBase) -> bool:
+        """Runs tasks until a pill, or until the actor must be replaced."""
+        while True:
+            next_task, src_q = await self._get_next_task()
+            if next_task is POISON_PILL:
+                return False
+            self.in_prog += 1
+            try:
+                await self._process_task(running_actor, next_task, src_q)
+            except ActorListenBreaker:
+                return True
+            finally:
+                self.in_prog -= 1
+
+    async def _stop(self, running_actor: ActorBase):
         try:
-            self.dist_api.kill(running_actor)
-        except Exception:  # pragma: no cover
-            pass
+            await self.dist_api.stop_actor(running_actor)
+        except Exception as e:  # pragma: no cover
+            self._log("actor stop failed", error=repr(e))
 
     async def _get_next_task(self):
         while True:
@@ -609,15 +613,13 @@ class ActorSet:
         task: "SchedulerTask",
         source_queue: TaskQueue,
     ):
-        if task is POISON_PILL:
-            raise ActorPoisoned("poisoned")
-        if task.rate_costs:
-            while True:
-                wait = self._rate_gate.try_consume(task.rate_costs)
-                if wait <= 0:
-                    break
-                await asyncio.sleep(wait)
         try:
+            if task.rate_costs:
+                while True:
+                    wait = self._rate_gate.try_consume(task.rate_costs)
+                    if wait <= 0:
+                        break
+                    await asyncio.sleep(wait)
             future = self.dist_api.get_future(running_actor, task)
             if self._task_timeout is not None:
                 out = await asyncio.wait_for(future, timeout=self._task_timeout)
@@ -628,37 +630,29 @@ class ActorSet:
                     out = out.unwrap()
                 raise out
             self._result_queue.put(TaskResult(out, True, source_queue))
-            return
+        except ActorBroken as e:
+            self._log("actor broke", error=repr(e))
+            self._retry_or_report(task, source_queue, e)
+            raise
         except ActorListenBreaker:
-            await self._task_queue.queue.put(task)
+            self._task_queue.queue.put_nowait(task)
             raise
         except asyncio.TimeoutError:
-            task.fail_count += 1
-            if task.fail_count > task.max_fails:
-                err = TimeoutError(
-                    f"task timed out after {self._task_timeout}s (actor={self.name})"
-                )
-                self._result_queue.put(TaskResult(err, False, source_queue))
-            else:
-                await self._task_queue.queue.put(task)
+            err = TimeoutError(
+                f"task timed out after {self._task_timeout}s (actor={self.name})"
+            )
+            self._retry_or_report(task, source_queue, err)
             raise ActorListenBreaker("task_timeout")
         except self.dist_api.exception as e:
             self._log("remote task error", error=repr(e))
-            task.fail_count += 1
-            if task.fail_count > task.max_fails:
-                exc = self.dist_api.parse_exception(e)
-                self._result_queue.put(TaskResult(exc, False, source_queue))
-            else:
-                await self._task_queue.queue.put(task)
+            self._retry_or_report(task, source_queue, self.dist_api.parse_exception(e))
 
-    async def _end_actor(self, running_actor: ActorBase, e, name):
-        self._safe_kill(running_actor)
-        self._actor_listening_async_task_dict.pop(name, None)
-        if isinstance(e, ActorPoisoned):
-            if not self._poisoning_done_future.done():
-                self._poisoning_done_future.set_result(True)
+    def _retry_or_report(self, task: "SchedulerTask", source_queue, err) -> None:
+        task.fail_count += 1
+        if task.fail_count > task.max_fails:
+            self._result_queue.put(TaskResult(err, False, source_queue))
         else:
-            await self.add_new_actor()
+            self._task_queue.queue.put_nowait(task)
 
     def _log(self, msg, **kwargs):
         if self._debug:

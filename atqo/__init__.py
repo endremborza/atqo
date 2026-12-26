@@ -9,6 +9,7 @@ from .distributed_apis import (
     get_lock,
 )
 from .exceptions import (
+    ActorBroken,
     ImpossibleRateCost,
     NotEnoughResources,
     NotEnoughResourcesToContinue,
@@ -24,6 +25,7 @@ __version__ = "2.1.0"
 
 __all__ = [
     "ActorBase",
+    "ActorBroken",
     "ActorSlot",
     "DistAPIBase",
     "ImpossibleRateCost",

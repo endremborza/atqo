@@ -5,8 +5,10 @@ class ActorListenBreaker(Exception):
     pass
 
 
-class ActorPoisoned(ActorListenBreaker):
-    pass
+class ActorBroken(ActorListenBreaker):
+    """The actor failed while it held a task (its worker died, or the channel
+    to it broke), so its state is unknown: it is replaced, and the attempt
+    counts against the task's ``allowed_fail_count``."""
 
 
 class NotEnoughResources(Exception):
