@@ -14,7 +14,7 @@ from .exceptions import (
 from .locks import FileLock, acquire_lock, get_lock
 from .simplified_functions import parallel_consume, parallel_map
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "ActorBase",
