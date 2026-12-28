@@ -1,3 +1,11 @@
+## v3.0.1
+
+- A `MultiProcAPI` worker now stops its actor however its life ends: on a pill, SIGTERM, its manager going away, or an exception. A SIGTERM that arrives while the actor is still being built waits until construction finishes, so what the actor started is stopped too.
+- A scheduler that is killed or exits without `cleanup()` no longer leaves what its actors started (a browser, say) running on Linux. The parent-death signal is now SIGTERM, so workers get to run `stop()`, and the manager is covered too.
+- Each worker leads its own process group, and a stop that overruns `_WORKER_STOP_GRACE`, or a start that times out, kills the whole group. A worker whose scheduler is gone kills its group itself at `_WORKER_EXIT_DEADLINE`, with a `faulthandler` watchdog behind it. A terminal's Ctrl-C and Ctrl-Z now reach only the scheduler's process, whose cleanup stops the workers.
+
+---
+
 ## v3.0.0
 
 - **Breaking:** Rate limiting is removed: `RateLimit`, `Scheduler(rate_limits=...)`, `SchedulerTask.rate_costs`, `UnknownRateLimit` and `ImpossibleRateCost` are gone. `SchedulerTask`'s third positional field is now `allowed_fail_count`.
