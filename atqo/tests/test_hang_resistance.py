@@ -1,6 +1,7 @@
 """Each test here MUST terminate. They probe the worst-case scheduler paths:
 silent crashes, missing progress, impossible tasks, hung actor starts."""
 
+import multiprocessing as mp
 import os
 import signal
 import subprocess
@@ -20,7 +21,7 @@ from atqo import (
     SingleCPUActor,
     SyncAPI,
 )
-from atqo.distributed_apis import _pid_alive
+from atqo.distributed_apis import _RESULT_POLL, _WORKER_STOP_GRACE, _pid_alive
 
 
 class Echo(SingleCPUActor):
@@ -60,6 +61,13 @@ class OwnsAChild(ActorBase):  # pragma: no cover
         self._child.wait()
 
 
+class TerminatedWhileBuilt(OwnsAChild):  # pragma: no cover
+    def __init__(self, pid_file: str) -> None:
+        super().__init__(pid_file)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+
+
 class IgnoresSigterm(ActorBase):  # pragma: no cover
     def __init__(self, pid_file: str) -> None:
         with open(pid_file, "a") as f:
@@ -72,6 +80,33 @@ class IgnoresSigterm(ActorBase):  # pragma: no cover
 
 def _pids(pid_file: Path) -> list[int]:
     return [int(line) for line in pid_file.read_text().split()]
+
+
+def _all_gone(pids: list[int], within: float) -> bool:
+    deadline = time.monotonic() + within
+    while True:
+        time.sleep(_RESULT_POLL)
+        alive = any(_pid_alive(pid) for pid in pids)
+        if not alive or time.monotonic() > deadline:
+            return not alive
+
+
+_left_open: list[Scheduler] = []
+
+
+def _serve_then_end(pid_file: str, killed: bool) -> None:  # pragma: no cover
+    """Runs a task on an OwnsAChild worker, then waits to be killed, or ends
+    this process with the scheduler still open."""
+    slot = ActorSlot(OwnsAChild, kwargs={"pid_file": pid_file}, requirements={"cpu": 1})
+    sch = Scheduler(
+        actors=[slot], resources={"cpu": 1}, distributed_system=MultiProcAPI
+    )
+    sch.refill_task_queue([SchedulerTask(0.0)])
+    list(sch.iter_until_n_tasks_remain(0))
+    _left_open.append(sch)
+    if killed:
+        Path(pid_file).with_suffix(".served").touch()
+        threading.Event().wait()
 
 
 @pytest.mark.timeout(5)
@@ -198,6 +233,39 @@ def test_a_timed_out_worker_runs_its_actors_stop(tmp_path):
         sch.refill_task_queue([SchedulerTask(60.0, allowed_fail_count=0)])
         out = sch.join()
     assert [type(r) for r in out] == [TimeoutError]
+    assert not any(_pid_alive(pid) for pid in _pids(pid_file))
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("killed", [True, False], ids=["killed", "left-open"])
+def test_what_actors_started_ends_with_the_schedulers_process(
+    tmp_path: Path, killed: bool
+):
+    pid_file = tmp_path / "pids"
+    args = (str(pid_file), killed)
+    proc = mp.get_context("spawn").Process(target=_serve_then_end, args=args)
+    proc.start()
+    if killed:
+        while not pid_file.with_suffix(".served").exists():
+            time.sleep(_RESULT_POLL)
+        proc.kill()
+    proc.join()
+    assert _all_gone(_pids(pid_file), within=_WORKER_STOP_GRACE)
+
+
+@pytest.mark.timeout(15)
+def test_a_worker_terminated_while_building_its_actor_stops_it(tmp_path: Path):
+    pid_file = tmp_path / "pids"
+    slot = ActorSlot(
+        TerminatedWhileBuilt,
+        kwargs={"pid_file": str(pid_file)},
+        requirements={"cpu": 1},
+    )
+    with Scheduler(
+        actors=[slot], resources={"cpu": 1}, distributed_system=MultiProcAPI
+    ) as sch:
+        with pytest.raises(RuntimeError):
+            sch.refill_task_queue([SchedulerTask(1)])
     assert not any(_pid_alive(pid) for pid in _pids(pid_file))
 
 

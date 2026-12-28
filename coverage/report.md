@@ -3,7 +3,7 @@
 | atqo/\_\_init\_\_.py                      |        8 |        0 |    100% |
 | atqo/bases.py                             |       31 |        0 |    100% |
 | atqo/core.py                              |      420 |        0 |    100% |
-| atqo/distributed\_apis.py                 |      134 |        7 |     95% |
+| atqo/distributed\_apis.py                 |      147 |        7 |     95% |
 | atqo/exceptions.py                        |       27 |        0 |    100% |
 | atqo/exchange.py                          |      162 |        0 |    100% |
 | atqo/locks.py                             |       45 |        0 |    100% |
@@ -17,11 +17,11 @@
 | atqo/tests/test\_coverage\_gaps.py        |      174 |        4 |     98% |
 | atqo/tests/test\_dist\_apis.py            |        5 |        0 |    100% |
 | atqo/tests/test\_exchange.py              |       43 |        0 |    100% |
-| atqo/tests/test\_hang\_resistance.py      |      116 |        0 |    100% |
+| atqo/tests/test\_hang\_resistance.py      |      146 |        0 |    100% |
 | atqo/tests/test\_locks.py                 |       47 |        5 |     89% |
 | atqo/tests/test\_parallelism.py           |       65 |        0 |    100% |
 | atqo/tests/test\_resize.py                |      202 |        1 |     99% |
 | atqo/tests/test\_simplified\_functions.py |       25 |        0 |    100% |
 | atqo/tests/test\_validation.py            |       50 |        0 |    100% |
 | atqo/utils.py                             |        8 |        0 |    100% |
-| **TOTAL**                                 | **1805** |   **17** | **99%** |
+| **TOTAL**                                 | **1848** |   **17** | **99%** |

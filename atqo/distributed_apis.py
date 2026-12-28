@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 # Poll interval for blocking queue reads, so a worker that died without
 # answering is noticed promptly rather than blocking a get() forever; how long a
 # worker may take to construct its actor before it counts as hung and is
-# killed; and the grace a worker gets to stop its actor and exit, on poison when
-# idle or on SIGTERM when busy, before it is force-killed.
+# killed; and the grace a worker gets to stop its actor and exit, however the
+# stop comes, before it is killed.
 _RESULT_POLL = 0.2
 _WORKER_START_TIMEOUT = 120.0
 _WORKER_STOP_GRACE = 5.0
@@ -36,10 +36,12 @@ class SyncAPI(DistAPIBase):
 class MultiProcAPI(DistAPIBase):
     def __init__(self) -> None:
         mp.set_start_method("spawn", force=True)
-        self.man = mp.Manager()
         # starting and stopping a worker block for as long as the worker takes,
-        # so they run here, concurrently, and the event loop keeps serving
+        # so they run here, concurrently, and the event loop keeps serving. The
+        # manager starts here too: a process is signalled when the thread that
+        # started it exits (_set_parent_death_signal), and these live until join
         self._lifecycle = ThreadPoolExecutor(thread_name_prefix="atqo-lifecycle")
+        self.man = self._lifecycle.submit(_start_manager).result()
 
     async def start_actor(self, actor_creator) -> ActorBase:
         return await self._off_loop(MPActorWrap, actor_creator, self.man)
@@ -128,35 +130,54 @@ class DistArg:
     poison: bool = False
 
 
+def _start_manager() -> SyncManager:
+    man = SyncManager()
+    man.start(_set_parent_death_signal)
+    return man
+
+
 def _work_mp_actor(actor_cls, in_q, out_q, setup_q):
+    """A worker's life. However it ends, by poison, SIGTERM, the manager going
+    away or an exception, the actor's stop runs, within ``_WORKER_STOP_GRACE``."""
     _set_parent_death_signal()
+    terminated = False
+
+    def defer_stop(*_) -> None:  # pragma: no cover
+        nonlocal terminated
+        terminated = True
+        _set_exit_deadline(_WORKER_STOP_GRACE)
+
+    # a SIGTERM while the actor is built waits for it, so what it starts stops
+    signal.signal(signal.SIGTERM, defer_stop)
     try:
         actor: ActorBase = actor_cls()
     except Exception as e:
         setup_q.put(e)
         return
     signal.signal(signal.SIGTERM, lambda *_: _stop_and_exit(actor))
+    if terminated:  # pragma: no cover
+        _stop_and_exit(actor)
     setup_q.put(0)
-    while True:
-        arg: DistArg = in_q.get()
-        if arg.poison:
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            actor.stop()
-            return
-        try:
-            res = actor.consume(arg.arg)
-        except Exception as e:
-            res = DistantException.wrap(e)
-        out_q.put(res)
+    try:
+        while not (arg := in_q.get()).poison:
+            try:
+                res = actor.consume(arg.arg)
+            except Exception as e:
+                res = DistantException.wrap(e)
+            out_q.put(res)
+    except (EOFError, OSError):
+        pass  # the manager is gone, and the scheduler with it
+    finally:
+        _stop(actor)
+    _set_exit_deadline(0)
 
 
 def _stop_and_exit(actor: ActorBase) -> None:  # pragma: no cover
     """A worker's SIGTERM: stop the actor, interrupting its task, and exit at
     once, so no handler in the task's code can keep the worker alive."""
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     code = 0
     try:
-        actor.stop()
+        _stop(actor)
     except BaseException:
         traceback.print_exc()
         code = 1
@@ -164,6 +185,21 @@ def _stop_and_exit(actor: ActorBase) -> None:  # pragma: no cover
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(code)
+
+
+def _stop(actor: ActorBase) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _set_exit_deadline(_WORKER_STOP_GRACE)
+    actor.stop()
+
+
+def _set_exit_deadline(secs: float) -> None:
+    """The kernel ends this worker ``secs`` from now, whatever it is doing then,
+    so a stop that hangs cannot outlive a scheduler gone away; 0 disarms it."""
+    if sys.platform == "win32":  # pragma: no cover
+        return
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, secs)
 
 
 def _recv_or_worker_died(q, worker_pid: int, timeout: Optional[float] = None):
@@ -208,15 +244,17 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _set_parent_death_signal():
-    """Linux: have the kernel SIGKILL this worker if the parent dies, so an
-    abruptly-killed scheduler (SIGKILL, crash) can't leak blocked workers that
-    sit forever holding resources/ports."""
+    """Linux: have the kernel SIGTERM this process once the thread that started
+    it exits, which for a lifecycle thread is at ``MultiProcAPI.join`` or when
+    the scheduler's process dies (SIGKILL, crash). A worker then stops its
+    actor, and nothing outlives the scheduler holding resources or ports."""
     if sys.platform != "linux":  # pragma: no cover
         return
     try:
         PR_SET_PDEATHSIG = 1
-        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
-        if os.getppid() == 1:  # parent already died before prctl ran
-            os.kill(os.getpid(), signal.SIGKILL)  # pragma: no cover
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        parent = mp.parent_process()
+        if parent is not None and os.getppid() != parent.pid:  # pragma: no cover
+            os.kill(os.getpid(), signal.SIGTERM)  # the parent died before prctl
     except Exception:  # pragma: no cover
         pass
