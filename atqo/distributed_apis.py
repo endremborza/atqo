@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import ctypes
+import faulthandler
 import multiprocessing as mp
 import os
 import queue
@@ -22,11 +24,13 @@ if TYPE_CHECKING:
 # Poll interval for blocking queue reads, so a worker that died without
 # answering is noticed promptly rather than blocking a get() forever; how long a
 # worker may take to construct its actor before it counts as hung and is
-# killed; and the grace a worker gets to stop its actor and exit, however the
-# stop comes, before it is killed.
+# killed; the grace a worker gets to stop its actor and exit before its
+# scheduler kills it with its process group; and the later deadline at which a
+# worker kills its group itself, so a scheduler still there always kills first.
 _RESULT_POLL = 0.2
 _WORKER_START_TIMEOUT = 120.0
 _WORKER_STOP_GRACE = 5.0
+_WORKER_EXIT_DEADLINE = 2 * _WORKER_STOP_GRACE
 
 
 class SyncAPI(DistAPIBase):
@@ -81,8 +85,7 @@ class MPActorWrap(ActorBase):
         try:
             res = _recv_or_worker_died(setup_q, self.proc.pid, _WORKER_START_TIMEOUT)
         except TimeoutError:
-            self.proc.kill()
-            self.proc.join(timeout=_WORKER_STOP_GRACE)
+            self._kill()
             raise
         if isinstance(res, Exception):
             self.proc.join(timeout=_WORKER_STOP_GRACE)
@@ -103,8 +106,7 @@ class MPActorWrap(ActorBase):
                 self.proc.join(timeout=_WORKER_STOP_GRACE)
         finally:
             if self.proc.is_alive():
-                self.proc.kill()
-                self.proc.join(timeout=_WORKER_STOP_GRACE)
+                self._kill()
             # safe now: a result wait blocked on a dead worker unblocks via the
             # liveness check in _call, so wait=True can't hang here.
             self.pool.shutdown(wait=True, cancel_futures=True)
@@ -123,6 +125,16 @@ class MPActorWrap(ActorBase):
         self._holds_task = False
         return out
 
+    def _kill(self) -> None:
+        """Kills the worker and everything in its process group, which holds
+        what its actor started unless that left the group."""
+        if sys.platform != "win32":
+            # no group yet if the worker has not made it
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+        self.proc.kill()
+        self.proc.join(timeout=_WORKER_STOP_GRACE)
+
 
 @dataclass
 class DistArg:
@@ -138,14 +150,16 @@ def _start_manager() -> SyncManager:
 
 def _work_mp_actor(actor_cls, in_q, out_q, setup_q):
     """A worker's life. However it ends, by poison, SIGTERM, the manager going
-    away or an exception, the actor's stop runs, within ``_WORKER_STOP_GRACE``."""
+    away or an exception, the actor's stop runs, within ``_WORKER_EXIT_DEADLINE``."""
+    if sys.platform != "win32":
+        os.setpgid(0, 0)
     _set_parent_death_signal()
     terminated = False
 
     def defer_stop(*_) -> None:  # pragma: no cover
         nonlocal terminated
         terminated = True
-        _set_exit_deadline(_WORKER_STOP_GRACE)
+        _arm_exit_deadline()
 
     # a SIGTERM while the actor is built waits for it, so what it starts stops
     signal.signal(signal.SIGTERM, defer_stop)
@@ -169,7 +183,7 @@ def _work_mp_actor(actor_cls, in_q, out_q, setup_q):
         pass  # the manager is gone, and the scheduler with it
     finally:
         _stop(actor)
-    _set_exit_deadline(0)
+    _disarm_exit_deadline()
 
 
 def _stop_and_exit(actor: ActorBase) -> None:  # pragma: no cover
@@ -189,17 +203,28 @@ def _stop_and_exit(actor: ActorBase) -> None:  # pragma: no cover
 
 def _stop(actor: ActorBase) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    _set_exit_deadline(_WORKER_STOP_GRACE)
+    _arm_exit_deadline()
     actor.stop()
 
 
-def _set_exit_deadline(secs: float) -> None:
-    """The kernel ends this worker ``secs`` from now, whatever it is doing then,
-    so a stop that hangs cannot outlive a scheduler gone away; 0 disarms it."""
+def _arm_exit_deadline() -> None:
+    """At ``_WORKER_EXIT_DEADLINE`` the worker kills its process group, itself
+    and what its actor started with it, so a stop that hangs cannot outlive a
+    scheduler gone away. A worker stuck where Python cannot run that handler is
+    ended alone ``_WORKER_STOP_GRACE`` later by faulthandler's watchdog, a C
+    thread that needs no GIL."""
+    backstop = _WORKER_EXIT_DEADLINE + _WORKER_STOP_GRACE
+    faulthandler.dump_traceback_later(backstop, exit=True)
     if sys.platform == "win32":  # pragma: no cover
         return
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.setitimer(signal.ITIMER_REAL, secs)
+    signal.signal(signal.SIGALRM, lambda *_: os.killpg(0, signal.SIGKILL))
+    signal.setitimer(signal.ITIMER_REAL, _WORKER_EXIT_DEADLINE)
+
+
+def _disarm_exit_deadline() -> None:
+    faulthandler.cancel_dump_traceback_later()
+    if sys.platform != "win32":
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def _recv_or_worker_died(q, worker_pid: int, timeout: Optional[float] = None):

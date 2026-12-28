@@ -104,4 +104,4 @@ A resize never cuts a task short. It first retires the surplus actors, an idle o
 
 `cleanup()` always terminates: it cancels listeners and stops the event loop unconditionally. `join()` first waits for the remaining results, which `stall_timeout` bounds.
 
-Under `MultiProcAPI` a worker stops its actor however its life ends: on retirement, a task timeout, `cleanup()`, the scheduler's process exiting without `cleanup()`, or, on Linux, that process dying (SIGKILL, a crash). Each stop gets `_WORKER_STOP_GRACE`, after which the worker is killed.
+Under `MultiProcAPI` a worker stops its actor however its life ends: on retirement, a task timeout, `cleanup()`, the scheduler's process exiting without `cleanup()`, or, on Linux, that process dying (SIGKILL, a crash). Each stop gets `_WORKER_STOP_GRACE`, after which the scheduler kills the worker's process group, which holds whatever its actor started (a browser) unless that left the group. A worker whose scheduler is gone kills its process group itself at `_WORKER_EXIT_DEADLINE`. Workers lead their own process groups, so a terminal's Ctrl-C reaches only the scheduler's process, whose cleanup or exit stops them.
